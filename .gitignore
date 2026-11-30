@@ -1,0 +1,9 @@
+.codex_task.md
+runs/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.pt
+*.pth
+*.npz
+*.egg-info/
