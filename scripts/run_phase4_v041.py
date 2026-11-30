@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from concurrent.futures import ProcessPoolExecutor
 from itertools import product
 from pathlib import Path
 
@@ -40,7 +41,7 @@ Anchors = dict[tuple[str, int], Tensor]
 
 
 def train_subject(
-    variant: str, subject: str, args: argparse.Namespace, device: torch.device, model_dir: Path,
+    variant: str, subject: str, args: argparse.Namespace, device: torch.device, model_path: Path,
 ) -> tuple[CanonicalFlowSubject, dict[str, list[StepSample]], dict, dict]:
     """Train on whole trials and reload the checkpoint selected by validation loss."""
     bank, stats = prepare_splits(subject_allscenes_groups(subject))
@@ -50,7 +51,6 @@ def train_subject(
     model = CanonicalFlowSubject(variant).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
     best_score = float("inf")
-    model_path = model_dir / f"{variant}_{subject}.pt"
     eval_every = 1 if args.smoke else 10
 
     for epoch in range(1, args.epochs + 1):
@@ -74,6 +74,15 @@ def train_subject(
     model.load_state_dict(torch.load(model_path, map_location=device, weights_only=True))
     model.eval().requires_grad_(False)
     return model, bank, stats, {"best_epoch": best_epoch, "valid_objective": best_score}
+
+
+def train_and_score_subject(
+    variant: str, subject: str, args: argparse.Namespace, device: torch.device, model_path: Path,
+) -> tuple[dict[str, list[StepSample]], dict, dict[str, dict[str, np.ndarray]], np.ndarray]:
+    """Save the selected checkpoint and return the prepared steps and held-out scores."""
+    model, bank, stats, selection = train_subject(variant, subject, args, device, model_path)
+    test_metrics, test_steps = evaluate(model, bank["test"], stats)
+    return bank, {**selection, "test": test_metrics}, test_steps, torch.get_rng_state().numpy()
 
 
 @torch.no_grad()
@@ -273,29 +282,52 @@ def main() -> None:
     parser.add_argument("--vel-weight", type=float, default=5.0)
     parser.add_argument("--auto-weight", type=float, default=0.2)
     parser.add_argument("--outdir", default="runs/v0.4.1_cross_subject_flow")
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    parser.add_argument("--workers", type=int, default=5)
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
     if args.smoke:
         args.subjects, args.epochs, args.align_steps = ["S001", "S002"], 2, 5
-    device = torch.device("cuda" if torch.cuda.is_available() and not args.smoke else "cpu")
+    device = torch.device("cpu" if args.smoke else args.device)
     torch.set_num_threads(1)
 
     outdir = Path(args.outdir)
     model_dir = outdir / "models"
     model_dir.mkdir(parents=True, exist_ok=True)
+    model_paths = {
+        (variant, subject): model_dir / f"{variant}_{subject}.pt"
+        for variant, subject in product(VARIANTS, args.subjects)
+    }
+    jobs = {}
+    if args.workers > 1 and device.type == "cpu" and not args.smoke:
+        with ProcessPoolExecutor(
+            max_workers=min(args.workers, len(model_paths)), initializer=torch.set_num_threads, initargs=(1,),
+        ) as pool:
+            jobs = {
+                (variant, subject): pool.submit(train_and_score_subject, variant, subject, args, device, path)
+                for (variant, subject), path in model_paths.items()
+            }
+
     summary = {"config": {**vars(args), "device": str(device)}, "models": {}, "alignment": {}}
     archive = {}
     for variant in VARIANTS:
         fields, trajectories, points, anchors = {}, {}, {}, {}
         summary["models"][variant] = {}
         for subject in args.subjects:
-            model, bank, stats, selection = train_subject(variant, subject, args, device, model_dir)
-            test_metrics, test_steps = evaluate(model, bank["test"], stats)
+            key = (variant, subject)
+            model_path = model_paths[key]
+            bank, result, test_steps, rng_state = (
+                jobs[key].result() if jobs else train_and_score_subject(variant, subject, args, device, model_path)
+            )
+            model = CanonicalFlowSubject(variant).to(device)
+            model.load_state_dict(torch.load(model_path, map_location=device, weights_only=True))
+            model.eval().requires_grad_(False)
+            # Continue from training's CPU RNG state so alignment keeps its seeded sampling.
+            torch.set_rng_state(torch.from_numpy(rng_state))
             field, paths, test_latents = canonical_trajectories(model, bank, test_steps)
             fields[subject], trajectories[subject] = field, paths
             points[subject] = {split: torch.cat([z for _, z, _ in steps]) for split, steps in paths.items()}
             anchors[subject] = {split: scene_phase_anchors(steps) for split, steps in paths.items()}
-            result = {**selection, "test": test_metrics}
             if variant == "3B":
                 result["diffeo_roundtrip_err"] = model.diffeo_readout.roundtrip_error(test_latents).item()
             summary["models"][variant][subject] = result
