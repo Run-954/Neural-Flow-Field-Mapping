@@ -117,3 +117,12 @@ def s001_multiscene_groups(unseen_scene: str = "StairAscent") -> dict[str, list[
         "test_seen": [f"S001/{scene}/Trial05" for scene in seen],
         "test_unseen": [f"S001/{unseen_scene}/Trial{i:02d}" for i in range(1, 6)],
     }
+
+
+def s001_allscenes_groups() -> dict[str, list[str]]:
+    """Split each S001 scene into disjoint train, validation, and test trials."""
+    return {
+        "train": [f"S001/{scene}/Trial{i:02d}" for scene in SCENES for i in range(1, 4)],
+        "valid": [f"S001/{scene}/Trial04" for scene in SCENES],
+        "test": [f"S001/{scene}/Trial05" for scene in SCENES],
+    }

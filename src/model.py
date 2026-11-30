@@ -33,7 +33,10 @@ class CPGFlowModel(nn.Module):
         self.raw_gamma = nn.Parameter(torch.tensor(math.log(math.expm1(3.0 - 0.5))))
         self.shape_net = nn.Sequential(nn.Linear(2, hidden_width), nn.SiLU(), nn.Linear(hidden_width, 2))
         self.ctrl_net = nn.Sequential(nn.Linear(2, hidden_width), nn.SiLU(), nn.Linear(hidden_width, 2 * ctrl_dim))
-        self.readout = nn.Sequential(nn.Linear(2, hidden_width), nn.Tanh(), nn.Linear(hidden_width, 2))
+        self.readout_linear = nn.Linear(2, 2)
+        self.readout_mlp = nn.Sequential(nn.Linear(2, hidden_width), nn.Tanh(), nn.Linear(hidden_width, 2))
+        nn.init.zeros_(self.readout_mlp[-1].weight)
+        nn.init.zeros_(self.readout_mlp[-1].bias)
         with torch.no_grad():
             self.u_mean.weight.mul_(0.1)
         nn.init.zeros_(self.u_mean.bias)
@@ -77,6 +80,10 @@ class CPGFlowModel(nn.Module):
         kl = 0.5 * (torch.cat((kl_initial, kl_next), dim=1) - 1 - 2 * logstd).sum(dim=-1)
         return (kl.masked_fill(~mask, 0).sum(dim=1) / mask.sum(dim=1).clamp_min(1)).mean()
 
+    def decode(self, z: Tensor) -> Tensor:
+        """Map latent states [..., 2] to standardized hip and knee angles."""
+        return self.readout_linear(z) + self.readout_mlp(z)
+
     def forward(self, emg: Tensor, lengths: Tensor, *, sample_u: bool = True) -> dict[str, Tensor]:
         """Decode [batch, time, channels] EMG into states and predictions from frame two."""
         packed = pack_padded_sequence(emg, lengths.cpu(), batch_first=True, enforce_sorted=False)
@@ -95,8 +102,8 @@ class CPGFlowModel(nn.Module):
         z_ctrl = torch.stack(controlled, dim=1)[:, 1:]
         z_auto = torch.stack(autonomous, dim=1)[:, 1:]
         return {
-            "pred_ctrl": self.readout(z_ctrl),
-            "pred_auto": self.readout(z_auto),
+            "pred_ctrl": self.decode(z_ctrl),
+            "pred_auto": self.decode(z_auto),
             "z_ctrl": z_ctrl,
             "z_auto": z_auto,
             "z0": z0,
