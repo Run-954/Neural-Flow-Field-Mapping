@@ -3,6 +3,8 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 from pathlib import Path
 
 import matplotlib
@@ -222,6 +224,48 @@ def plot_contact_maps(
     save_paper_png(fig, outdir / "fig2_contact_latent_map.png", dpi=400)
 
 
+def train_one_config(
+    config: tuple[str, str, float], *, args: argparse.Namespace,
+    batches: tuple[Batch, Batch, Batch], bank: dict[str, list[StepSample]],
+    stats: dict, outdir: Path, r_var: float,
+) -> tuple[dict, dict[str, dict[str, np.ndarray]]]:
+    """Train one configuration, save its checkpoint, and return test scores and trajectories."""
+    name, variant, contact_weight = config
+    train, valid, test = batches
+    device = train[0].device
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+    model = CanonicalCPGFlow(variant, ctrl_dim=args.ctrl_dim).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+    checkpoint = outdir / f"best_{name}.pt"
+    best_score = float("inf")
+    for epoch in range(1, args.epochs + 1):
+        model.train()
+        optimizer.zero_grad()
+        beta = args.kl_max * (1.0 - 0.99**epoch)
+        objective(model, train, args, beta, contact_weight, sample_u=True).backward()
+        clip_grad_norm_(model.parameters(), 5.0)
+        optimizer.step()
+        if epoch % args.eval_every == 0 or epoch == args.epochs < args.eval_every:
+            model.eval()
+            with torch.no_grad():
+                score = objective(model, valid, args, args.kl_max, contact_weight, sample_u=False).item()
+            if score < best_score:
+                best_score, best_epoch = score, epoch
+                torch.save(model.state_dict(), checkpoint)
+            print(f"{name} epoch={epoch} val_obj={score:.6f}", flush=True)
+
+    model.load_state_dict(torch.load(checkpoint, map_location=device, weights_only=True))
+    model.eval()
+    fit = {"variant": variant, "contact_weight": contact_weight, "best_epoch": best_epoch, "val_obj": best_score}
+    if contact_weight == 0.0:
+        fit["probe_best_epoch"] = fit_contact_probe(model, train, valid, args.probe_epochs)
+        torch.save(model.state_dict(), checkpoint)
+    q_diag = calibrate_process_q(model, bank["valid"], device)
+    scores, steps = evaluate(model, bank["test"], test, stats, q_diag, r_var)
+    return {**fit, **scores, "q_diag": q_diag.cpu().tolist(), "r_var": r_var}, steps
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Compare canonical gait flows and a hip-only augmented UKF.")
     parser.add_argument("--epochs", type=int, default=1000)
@@ -233,12 +277,15 @@ def main() -> None:
     parser.add_argument("--auto-weight", type=float, default=0.2)
     parser.add_argument("--contact-weight", type=float, default=0.2)
     parser.add_argument("--hip-obs-std-deg", type=float, default=2.0)
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    parser.add_argument("--workers", type=int, default=5)
     parser.add_argument("--outdir", default="runs/v0.2.1_canonical_contact_ukf")
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
 
-    device = torch.device("cuda" if torch.cuda.is_available() and not args.smoke else "cpu")
-    epochs, probe_epochs = (2, 5) if args.smoke else (args.epochs, 200)
+    device = torch.device(args.device)
+    args.epochs, args.probe_epochs = (2, 5) if args.smoke else (args.epochs, 200)
+    args.eval_every = 1 if args.smoke else 10
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(1)
@@ -252,43 +299,28 @@ def main() -> None:
         ("3B_base", "3B", 0.0),
         ("3B_contact", "3B", args.contact_weight),
     )
-    summary = {"config": {**vars(args), "epochs": epochs, "probe_epochs": probe_epochs}, "test": {}}
-    results, models, archive = {}, {}, {}
-    for name, variant, contact_weight in configs:
-        torch.manual_seed(args.seed)
-        np.random.seed(args.seed)
-        model = CanonicalCPGFlow(variant, ctrl_dim=args.ctrl_dim).to(device)
-        optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
-        checkpoint = outdir / f"best_{name}.pt"
-        best_score = float("inf")
-        for epoch in range(1, epochs + 1):
-            model.train()
-            optimizer.zero_grad()
-            beta = args.kl_max * (1.0 - 0.99**epoch)
-            objective(model, train, args, beta, contact_weight, sample_u=True).backward()
-            clip_grad_norm_(model.parameters(), 5.0)
-            optimizer.step()
-            model.eval()
-            with torch.no_grad():
-                score = objective(model, valid, args, args.kl_max, contact_weight, sample_u=False).item()
-            if score < best_score:
-                best_score, best_epoch = score, epoch
-                torch.save(model.state_dict(), checkpoint)
-            if args.smoke or epoch % 10 == 0 or epoch == epochs:
-                print(f"{name} epoch={epoch} val_obj={score:.6f}", flush=True)
+    train_config = partial(
+        train_one_config, args=args, batches=(train, valid, test), bank=bank,
+        stats=stats, outdir=outdir, r_var=r_var,
+    )
+    if args.workers > 1 and args.device == "cpu" and not args.smoke:
+        with ProcessPoolExecutor(
+            max_workers=min(args.workers, len(configs)), initializer=torch.set_num_threads, initargs=(1,),
+        ) as executor:
+            config_results = list(executor.map(train_config, configs))
+    else:
+        config_results = map(train_config, configs)
 
-        model.load_state_dict(torch.load(checkpoint, map_location=device, weights_only=True))
-        fit = {"variant": variant, "contact_weight": contact_weight, "best_epoch": best_epoch, "val_obj": best_score}
-        if contact_weight == 0.0:
-            fit["probe_best_epoch"] = fit_contact_probe(model, train, valid, probe_epochs)
-            torch.save(model.state_dict(), checkpoint)
-        q_diag = calibrate_process_q(model, bank["valid"], device)
-        scores, steps = evaluate(model, bank["test"], test, stats, q_diag, r_var)
-        summary["test"][name] = {**fit, **scores, "q_diag": q_diag.cpu().tolist(), "r_var": r_var}
+    summary = {"config": vars(args), "test": {}}
+    results, models, archive = {}, {}, {}
+    for (name, variant, _), (scores, steps) in zip(configs, config_results):
+        summary["test"][name] = scores
         archive.update({f"test/{name}/{step}/{key}": value
                         for step, fields in steps.items() for key, value in fields.items()})
         if name in ("3A_contact", "3B_contact"):
-            results[name], models[name] = steps, model
+            model = CanonicalCPGFlow(variant, ctrl_dim=args.ctrl_dim).to(device)
+            model.load_state_dict(torch.load(outdir / f"best_{name}.pt", map_location=device, weights_only=True))
+            results[name], models[name] = steps, model.eval()
 
     (outdir / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     np.savez_compressed(outdir / "trajectories.npz", **archive)
