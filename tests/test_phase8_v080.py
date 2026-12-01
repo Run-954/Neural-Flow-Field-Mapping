@@ -63,9 +63,11 @@ def test_pushforward_velocity_matches_chain_rule(frozen_fields, mapping):
         u = torch.randn(*shape, 3, generator=generator)
         z = mapping.inverse(q)
         v = model.control_drift(z, u)
+        _, reference = torch.func.jvp(mapping.forward, (z,), (v,))
         finite_diff = (mapping(z + eps * v) - mapping(z - eps * v)) / (2 * eps)
         pushed = pushforward_control_velocity(model, mapping, q, u)
         assert pushed.shape == q.shape
+        torch.testing.assert_close(pushed, reference, atol=1e-6, rtol=0)
         torch.testing.assert_close(pushed, finite_diff, atol=1e-4, rtol=0)
 
 
@@ -95,9 +97,8 @@ def test_alpha_zero_matches_pure_phs_rollout(frozen_fields, mapping):
 def test_online_phs_streaming_matches_batch_and_is_causal(frozen_fields, mapping):
     shaper, model = frozen_fields
     emg = torch.randn(5, 12, generator=torch.Generator().manual_seed(10))
-    context, _ = model.encoder(emg[None])
-    first, _ = model.encoder(emg[None, :1])
-    z0, u_seq = model.ic_head(first[0, 0]), model.u_mean(context[0, 1:])
+    output = model(emg[None], torch.tensor([len(emg)]), sample_u=False)
+    z0, u_seq = output["z0"][0], output["u_mean"][0]
     q_diag = torch.tensor([1e-4, 3e-4, 0.005, 0.005, 0.005], dtype=torch.float64)
     batch = rollout_phs_closed_loop(shaper, model, mapping, z0, u_seq)
     hip = batch[:, 0] + torch.linspace(-0.02, 0.03, len(batch))

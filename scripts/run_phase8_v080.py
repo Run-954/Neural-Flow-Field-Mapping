@@ -14,7 +14,7 @@ import matplotlib
 import numpy as np
 import torch
 from torch import Tensor, nn
-from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence, pad_sequence
+from torch.nn.utils.rnn import pad_sequence
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -59,27 +59,18 @@ class PHSStep:
 
 @torch.no_grad()
 def extract_steps(model: UnifiedHopfFlow, samples: list[UnifiedStep], center: Tensor) -> list[PHSStep]:
-    """Encode whole steps for controls and use only frame-zero EMG for every IC."""
+    """Extract each backbone's native IC, trajectories and controls."""
     emg = pad_sequence([sample.emg for sample in samples], batch_first=True)
     lengths = torch.tensor([len(sample.emg) for sample in samples])
-    encoded, _ = model.encoder(pack_padded_sequence(emg, lengths, batch_first=True, enforce_sorted=False))
-    context, _ = pad_packed_sequence(encoded, batch_first=True)
-    first_context, _ = model.encoder(emg[:, :1])
-    z0 = model.ic_head(first_context[:, 0])
-    controls = model.u_mean(context[:, 1:])
-    controlled, autonomous = [z0], [z0]
-    for u in controls.unbind(dim=1):
-        controlled.append(model.step(controlled[-1], u))
-        autonomous.append(model.step(autonomous[-1]))
-    z_ctrl = torch.stack(controlled[1:], dim=1)
-    z_auto = torch.stack(autonomous[1:], dim=1)
-    return [
-        PHSStep(
-            sample, z0[i], z_ctrl[i, :len(sample.angle_deg)], z_auto[i, :len(sample.angle_deg)],
-            controls[i, :len(sample.angle_deg)], torch.deg2rad(torch.from_numpy(sample.angle_deg)) - center,
-        )
-        for i, sample in enumerate(samples)
-    ]
+    output = model(emg, lengths, sample_u=False)
+    steps = []
+    for i, sample in enumerate(samples):
+        n_frames = len(sample.angle_deg)
+        steps.append(PHSStep(
+            sample, output["z0"][i], output["z_ctrl"][i, :n_frames], output["z_auto"][i, :n_frames],
+            output["u_mean"][i, :n_frames], torch.deg2rad(torch.from_numpy(sample.angle_deg)) - center,
+        ))
+    return steps
 
 
 def alignment_points(steps: list[PHSStep]) -> tuple[Tensor, Tensor, Tensor, Tensor]:

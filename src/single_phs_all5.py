@@ -9,6 +9,7 @@ from time import perf_counter
 import numpy as np
 import torch
 from torch import Tensor, nn
+from torch.nn import functional as F
 from torch.nn.utils.rnn import pad_sequence
 
 from .hopf_phs_bridge import AnchoredHopfPHSDform, Field, field_alignment, phs_velocity
@@ -51,11 +52,32 @@ def unified_phs_alignment_loss(
 def pushforward_control_velocity(
     model: UnifiedHopfFlow, mapping: AnchoredHopfPHSDform, q: Tensor, u: Tensor,
 ) -> Tensor:
-    """Push a latent control [..., 3] to physical velocity [..., 2] in rad/s."""
+    """Push a control [..., 3] through the affine RK4 readout at q [..., 2] in rad/s."""
     z = mapping.inverse(q)
     v_ctrl = model.control_drift(z, u)
-    _, pushed = torch.func.jvp(mapping.forward, (z,), (v_ctrl,))
-    return pushed
+    affine = mapping.A.T
+    w, dw = z @ affine + mapping.b, v_ctrl @ affine
+    linear_in, tanh_in, linear_hidden, tanh_hidden, linear_out = mapping.ode_net
+
+    def ode_with_tangent(points: Tensor, tangent: Tensor) -> tuple[Tensor, Tensor]:
+        # The elementwise tanh derivative kernel computes (1 - hidden²) * dh.
+        hidden = tanh_in(linear_in(points))
+        tangent = torch.ops.aten.tanh_backward(F.linear(tangent, linear_in.weight), hidden)
+        hidden = tanh_hidden(linear_hidden(hidden))
+        tangent = torch.ops.aten.tanh_backward(F.linear(tangent, linear_hidden.weight), hidden)
+        return linear_out(hidden), F.linear(tangent, linear_out.weight)
+
+    # Differentiate each RK4 stage at its own intermediate state.
+    step = 1.0 / mapping.ode_steps
+    half_step = step / 2
+    for _ in range(mapping.ode_steps):
+        k1, dk1 = ode_with_tangent(w, dw)
+        k2, dk2 = ode_with_tangent(torch.add(w, k1, alpha=half_step), torch.add(dw, dk1, alpha=half_step))
+        k3, dk3 = ode_with_tangent(torch.add(w, k2, alpha=half_step), torch.add(dw, dk2, alpha=half_step))
+        k4, dk4 = ode_with_tangent(torch.add(w, k3, alpha=step), torch.add(dw, dk3, alpha=step))
+        w = torch.add(w, k1 + 2 * (k2 + k3) + k4, alpha=step / 6)
+        dw = torch.add(dw, dk1 + 2 * (dk2 + dk3) + dk4, alpha=step / 6)
+    return dw
 
 
 def phs_closed_loop_velocity(
