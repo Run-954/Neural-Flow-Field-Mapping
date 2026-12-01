@@ -1,0 +1,301 @@
+"""Single-base PHS dynamics and causal EMG control in centered radians."""
+from __future__ import annotations
+
+from collections.abc import Sequence
+import math
+from pathlib import Path
+from time import perf_counter
+
+import numpy as np
+import torch
+from torch import Tensor, nn
+from torch.nn.utils.rnn import pad_sequence
+
+from .hopf_phs_bridge import AnchoredHopfPHSDform, Field, field_alignment, phs_velocity
+from .unified_model import UKF_QU_GRID, UnifiedHopfFlow
+
+V050_CHECKPOINT = Path("D:/Projects/nffm-v050-unified-framework/runs/v0.5.0_unified_framework/models/s001_3b_unified.pt")
+V060_CAUSAL_GRU_CHECKPOINT = Path("D:/Projects/nffm-v060-online-causal/runs/v0.6.0_online_causal/models/online_causal_gru.pt")
+BLEND_ALPHAS = (0.0, 0.25, 0.5, 0.75, 1.0)
+_SLOW_TAU = 0.30
+
+
+def load_frozen_v060_causal_gru(checkpoint: Path = V060_CAUSAL_GRU_CHECKPOINT) -> UnifiedHopfFlow:
+    """Load the frozen, strictly causal v0.6.0 model on CPU."""
+    model = UnifiedHopfFlow()
+    model.encoder = nn.GRU(12, 128, batch_first=True)
+    model.load_state_dict(torch.load(checkpoint, map_location="cpu", weights_only=True))
+    return model.eval().requires_grad_(False)
+
+
+def unified_phs_alignment_loss(
+    model: UnifiedHopfFlow, mapping: AnchoredHopfPHSDform, f_auto: Field, g_base_phs: Field,
+    z_all5: Tensor, q_all5: Tensor, z_lvl_auto: Tensor, q_lvl_truth: Tensor,
+    *, w_dir: float = 1.0, w_spd: float = 0.2, w_anc: float = 10.0, w_reg: float = 1e-3,
+) -> Tensor:
+    """Align the frozen autonomous fields on both domains and anchor the shared readout."""
+    z_field = torch.cat((z_lvl_auto, z_all5), dim=0)
+    q_field = torch.cat((q_lvl_truth, q_all5), dim=0)
+    q_hat, fwd_cos, inv_cos, residual = field_alignment(
+        mapping, f_auto, g_base_phs, z_field, q_field, use_speed_warp=True,
+    )
+    direction = 1 - (fwd_cos.mean() + inv_cos.mean()) / 2
+    # The suffix of q_hat is mapping(z_all5) from the forward JVP.
+    anchor_mse = (q_hat[len(z_lvl_auto):] - q_all5).square().mean()
+    return (
+        w_dir * direction + w_spd * residual.square().mean()
+        + w_anc * anchor_mse + w_reg * mapping.deformation_energy(z_all5)
+    )
+
+
+def pushforward_control_velocity(
+    model: UnifiedHopfFlow, mapping: AnchoredHopfPHSDform, q: Tensor, u: Tensor,
+) -> Tensor:
+    """Push a latent control [..., 3] to physical velocity [..., 2] in rad/s."""
+    z = mapping.inverse(q)
+    v_ctrl = model.control_drift(z, u)
+    _, pushed = torch.func.jvp(mapping.forward, (z,), (v_ctrl,))
+    return pushed
+
+
+def phs_closed_loop_velocity(
+    shaper: nn.Module, model: UnifiedHopfFlow, mapping: AnchoredHopfPHSDform,
+    q: Tensor, u: Tensor, *, alpha_blend: float = 1.0,
+) -> Tensor:
+    """Evaluate the time-warped base field plus the EMG control velocity in rad/s."""
+    v_base = mapping.speed_ratio(q) * phs_velocity(shaper, q)
+    if alpha_blend == 0.0:
+        return v_base
+    return v_base + alpha_blend * pushforward_control_velocity(model, mapping, q, u)
+
+
+def step_phs_closed_loop(
+    shaper: nn.Module, model: UnifiedHopfFlow, mapping: AnchoredHopfPHSDform,
+    q: Tensor, u: Tensor, *, dt: float = 0.01, alpha_blend: float = 1.0, substeps: int = 2,
+) -> Tensor:
+    """Advance one frame in centered radians with zero-order hold on the control."""
+    h = dt / substeps
+    for _ in range(substeps):
+        v = phs_closed_loop_velocity(shaper, model, mapping, q, u, alpha_blend=alpha_blend)
+        q = q + h * phs_closed_loop_velocity(
+            shaper, model, mapping, q + (h / 2) * v, u, alpha_blend=alpha_blend,
+        )
+    return q
+
+
+def rollout_phs_closed_loop(
+    shaper: nn.Module, model: UnifiedHopfFlow, mapping: AnchoredHopfPHSDform, z0: Tensor,
+    u_seq: Tensor, *, dt: float = 0.01, alpha_blend: float = 1.0, substeps: int = 2,
+) -> Tensor:
+    """Integrate frame-0 latent ICs using [T, ..., 3] controls and return q1 through qT."""
+    q = mapping(z0)
+    frames = []
+    for u in u_seq:
+        q = step_phs_closed_loop(shaper, model, mapping, q, u, dt=dt, alpha_blend=alpha_blend, substeps=substeps)
+        frames.append(q)
+    return torch.stack(frames) if frames else q.unsqueeze(0)[:0]
+
+
+class _PhysicalPHSUKF:
+    """Maintain a float64 physical posterior for one or more independent streams."""
+
+    def __init__(
+        self, shaper: nn.Module, model: UnifiedHopfFlow, mapping: AnchoredHopfPHSDform,
+        q0: Tensor, q_diag: Tensor, r_var: float, *, dt: float, alpha_blend: float, substeps: int,
+        slow_tau: float = _SLOW_TAU, alpha: float = 0.3, beta: float = 2.0, kappa: float = 0.0,
+    ) -> None:
+        self.shaper, self.model, self.mapping = shaper, model, mapping
+        self.dt, self.alpha_blend, self.substeps = dt, alpha_blend, substeps
+        self.r_var, self.decay = r_var, math.exp(-dt / slow_tau)
+        self.state = torch.cat((q0.double(), q0.new_zeros((*q0.shape[:-1], 3), dtype=torch.float64)), dim=-1)
+        q_diag = q_diag.to(self.state)
+        self.process_cov = torch.diag_embed(q_diag)
+        self.covariance = self.process_cov.expand(*q0.shape[:-1], 5, 5)
+        self.jitter = 1e-6 * torch.eye(5, device=q0.device, dtype=torch.float64)
+        self.spread = alpha**2 * (5 + kappa)
+        self.mean_weights = q_diag.new_full((11,), 0.5 / self.spread)
+        self.mean_weights[0] = 1 - 5 / self.spread
+        self.cov_weights = self.mean_weights.clone()
+        self.cov_weights[0] += 1 - alpha**2 + beta
+
+    def _sigma_points(self, center: Tensor, covariance: Tensor) -> Tensor:
+        offsets = torch.linalg.cholesky(self.spread * covariance + self.jitter).mT
+        center = center.unsqueeze(-2)
+        return torch.cat((center, center + offsets, center - offsets), dim=-2)
+
+    def update(self, control: Tensor, observation: Tensor | float | None) -> Tensor:
+        points = self._sigma_points(self.state, self.covariance)
+        slow = points[..., 2:]
+        # The physical field and control nets retain the frozen model's arithmetic dtype.
+        q_next = step_phs_closed_loop(
+            self.shaper, self.model, self.mapping, points[..., :2].to(control),
+            (control.unsqueeze(-2) + slow).to(control), dt=self.dt,
+            alpha_blend=self.alpha_blend, substeps=self.substeps,
+        )
+        propagated = torch.cat((q_next.double(), self.decay * slow), dim=-1)
+        state_pred = self.mean_weights @ propagated
+        residual = propagated - state_pred.unsqueeze(-2)
+        cov_pred = residual.mT @ (self.cov_weights[:, None] * residual) + self.process_cov
+        self.state, self.covariance = state_pred, cov_pred
+        if observation is not None:
+            # Resample after adding process noise, as in the latent v0.6.0 UKF.
+            points = self._sigma_points(state_pred, cov_pred)
+            hip = points[..., 0]
+            hip_pred = hip @ self.mean_weights
+            hip_residual = hip - hip_pred.unsqueeze(-1)
+            weighted_hip = self.cov_weights * hip_residual
+            innovation_var = (weighted_hip * hip_residual).sum(dim=-1) + self.r_var
+            cross_cov = ((points - state_pred.unsqueeze(-2)) * weighted_hip.unsqueeze(-1)).sum(dim=-2)
+            gain = cross_cov / innovation_var.unsqueeze(-1)
+            innovation = torch.as_tensor(observation, dtype=torch.float64, device=hip.device) - hip_pred
+            self.state = state_pred + gain * innovation.unsqueeze(-1)
+            covariance = cov_pred - cross_cov.unsqueeze(-1) * gain.unsqueeze(-2)
+            self.covariance = (covariance + covariance.mT) / 2
+        return self.state[..., :2].to(control)
+
+
+@torch.no_grad()
+def run_phs_closed_loop_ukf(
+    shaper: nn.Module, model: UnifiedHopfFlow, mapping: AnchoredHopfPHSDform, z0: Tensor,
+    u_seq: Tensor, hip_obs_rad: Tensor, q_diag: Tensor, *, hip_obs_std_deg: float = 2.0,
+    dt: float = 0.01, alpha_blend: float = 1.0, substeps: int = 2, slow_tau: float = _SLOW_TAU,
+) -> tuple[Tensor, Tensor]:
+    """Return filtered q [T, ..., 2] in centered radians and slow controls [T, ..., 3]."""
+    ukf = _PhysicalPHSUKF(
+        shaper, model, mapping, mapping(z0), q_diag, math.radians(hip_obs_std_deg)**2,
+        dt=dt, alpha_blend=alpha_blend, substeps=substeps, slow_tau=slow_tau,
+    )
+    if hip_obs_rad.shape != u_seq.shape[:-1]:
+        raise ValueError(f"hip_obs_rad must have shape {u_seq.shape[:-1]}, got {hip_obs_rad.shape}")
+    states = []
+    for u, hip in zip(u_seq, hip_obs_rad):
+        ukf.update(u, hip)
+        states.append(ukf.state)
+    trajectory = torch.stack(states) if states else ukf.state.unsqueeze(0)[:0]
+    return trajectory[..., :2].to(z0), trajectory[..., 2:]
+
+
+@torch.no_grad()
+def calibrate_phs_ukf_q(
+    shaper: nn.Module, model: UnifiedHopfFlow, mapping: AnchoredHopfPHSDform,
+    q_truths: Sequence[Tensor], u_seqs: Sequence[Tensor], *, q_u: float = 0.02,
+    dt: float = 0.01, alpha_blend: float = 1.0, substeps: int = 2,
+) -> Tensor:
+    """Fit process variances from within-step Valid transitions in centered radians."""
+    # Truth starts at frame 1. Control at frame t advances the state from t-1 to t.
+    previous = torch.cat([q[:-1] for q in q_truths])
+    target = torch.cat([q[1:] for q in q_truths])
+    control = torch.cat([u[1:] for u in u_seqs])
+    prediction = step_phs_closed_loop(
+        shaper, model, mapping, previous, control, dt=dt, alpha_blend=alpha_blend, substeps=substeps,
+    )
+    variance = (target.double() - prediction.double()).var(dim=0, correction=0).clamp_min(1e-5)
+    return torch.cat((variance, variance.new_full((3,), q_u)))
+
+
+@torch.no_grad()
+def select_phs_ukf_qu(
+    shaper: nn.Module, model: UnifiedHopfFlow, mapping: AnchoredHopfPHSDform,
+    z0: Tensor, q_truths: Sequence[Tensor], u_seqs: Sequence[Tensor],
+    *, hip_obs_std_deg: float = 2.0, dt: float = 0.01, substeps: int = 2,
+    grid: tuple[float, ...] = UKF_QU_GRID,
+) -> tuple[float, Tensor]:
+    """Select q_u by mean per-step knee RMSE in degrees over Valid."""
+    spatial_var = calibrate_phs_ukf_q(
+        shaper, model, mapping, q_truths, u_seqs, dt=dt, substeps=substeps,
+    )[:2]
+    candidates = torch.stack([
+        torch.cat((spatial_var, spatial_var.new_full((3,), q_u))) for q_u in grid
+    ])
+    # Run the candidate-by-step grid together; padding is excluded from scoring.
+    truth = pad_sequence(q_truths)
+    controls = pad_sequence(u_seqs)
+    n_candidates, n_steps = len(grid), len(q_truths)
+    filtered, _ = run_phs_closed_loop_ukf(
+        shaper, model, mapping, z0.expand(n_candidates, -1, -1),
+        controls.unsqueeze(1).expand(-1, n_candidates, -1, -1),
+        truth[..., 0].unsqueeze(1).expand(-1, n_candidates, -1),
+        candidates[:, None].expand(-1, n_steps, -1),
+        hip_obs_std_deg=hip_obs_std_deg, dt=dt, substeps=substeps,
+    )
+    error = torch.rad2deg(filtered[..., 1] - truth[..., 1].unsqueeze(1))
+    scores = torch.stack([error[:len(q), :, i].square().mean(dim=0).sqrt() for i, q in enumerate(q_truths)])
+    best = scores.mean(dim=0).argmin().item()
+    return grid[best], candidates[best]
+
+
+class OnlinePHSStreamingFilter:
+    """Stream standardized [12] EMG frames through the causal GRU at 100 Hz."""
+
+    def __init__(
+        self, shaper: nn.Module, model: UnifiedHopfFlow, mapping: AnchoredHopfPHSDform,
+        q_diag: Tensor | None = None, *, hip_obs_std_deg: float = 2.0, dt: float = 0.01,
+        alpha_blend: float = 1.0, substeps: int = 2,
+    ) -> None:
+        if not isinstance(model.encoder, nn.GRU) or model.encoder.bidirectional:
+            raise ValueError("OnlinePHSStreamingFilter requires a unidirectional GRU")
+        self.shaper, self.model, self.mapping = shaper, model, mapping
+        self.q_diag, self.r_var = q_diag, math.radians(hip_obs_std_deg)**2
+        self.dt, self.alpha_blend, self.substeps = dt, alpha_blend, substeps
+
+    @torch.no_grad()
+    def reset(self, emg_0: Tensor) -> Tensor:
+        """Reset from frame zero and return the initial physical position [2] in rad."""
+        context, self.hidden = self.model.encoder(emg_0[None, None])
+        self.q = self.mapping(self.model.ic_head(context[0, 0]))
+        self.ukf = None if self.q_diag is None else _PhysicalPHSUKF(
+            self.shaper, self.model, self.mapping, self.q, self.q_diag, self.r_var,
+            dt=self.dt, alpha_blend=self.alpha_blend, substeps=self.substeps,
+        )
+        return self.q
+
+    @torch.no_grad()
+    def step(self, emg_t: Tensor, hip_obs_rad_t: Tensor | float | None = None) -> dict[str, Tensor]:
+        """Advance one frame and return centered angles and bilateral contact probabilities."""
+        context, self.hidden = self.model.encoder(emg_t[None, None], self.hidden)
+        control = self.model.u_mean(context[0, 0])
+        if self.ukf is None:
+            self.q = step_phs_closed_loop(
+                self.shaper, self.model, self.mapping, self.q, control, dt=self.dt,
+                alpha_blend=self.alpha_blend, substeps=self.substeps,
+            )
+        else:
+            self.q = self.ukf.update(control, hip_obs_rad_t)
+        contact = self.model.predict_contact_logits(self.mapping.inverse(self.q)).sigmoid()
+        return {"q": self.q, "contact_probs": contact}
+
+
+@torch.no_grad()
+def benchmark_phs_streaming_latency(
+    shaper: nn.Module, model: UnifiedHopfFlow, mapping: AnchoredHopfPHSDform, emg: Tensor,
+    hip_obs_rad: Tensor, q_diag: Tensor, *, hip_obs_std_deg: float = 2.0, dt: float = 0.01,
+    substeps: int = 2, n_warmup: int = 20, n_iters: int = 200,
+) -> dict[str, dict[str, float]]:
+    """Time each complete inference frame on one CPU thread, excluding step resets."""
+    previous_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        results = {}
+        for mode, process_q in (("emg_only", None), ("emg_plus_ukf", q_diag)):
+            stream = OnlinePHSStreamingFilter(
+                shaper, model, mapping, process_q, hip_obs_std_deg=hip_obs_std_deg, dt=dt, substeps=substeps,
+            )
+            elapsed_ms = []
+            for i in range(n_warmup + n_iters):
+                frame = 1 + i % (len(emg) - 1)
+                if frame == 1:
+                    stream.reset(emg[0])
+                observation = hip_obs_rad[frame - 1] if process_q is not None else None
+                emg_t = emg[frame]
+                start = perf_counter()
+                stream.step(emg_t, observation)
+                if i >= n_warmup:
+                    elapsed_ms.append((perf_counter() - start) * 1000)
+            mean_ms = float(np.mean(elapsed_ms))
+            results[mode] = {
+                "mean_ms": mean_ms, "frontend_plus_mean_ms": mean_ms + 5.0,
+                **{f"p{p}_ms": float(np.percentile(elapsed_ms, p)) for p in (50, 95, 99)},
+            }
+        return results
+    finally:
+        torch.set_num_threads(previous_threads)
