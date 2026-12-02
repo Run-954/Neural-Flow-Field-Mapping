@@ -1,13 +1,15 @@
 import math
+from functools import partial
 from pathlib import Path
 
 import pytest
 import torch
 
-from src.hopf_phs_bridge import PHS_DIRS, AnchoredHopfPHSDform, load_phs_field
+from src.hopf_phs_bridge import PHS_DIRS, AnchoredHopfPHSDform, load_phs_field, phs_velocity
 from src.single_phs_all5 import (
     V050_CHECKPOINT, V060_CAUSAL_GRU_CHECKPOINT, OnlineLatentPHSUKFFilter,
     calibrate_latent_phs_ukf_q, load_frozen_v060_causal_gru, run_latent_phs_ukf, step_phs_closed_loop,
+    unified_phs_alignment_loss,
 )
 
 
@@ -30,6 +32,23 @@ def mapping():
     with torch.no_grad():
         layer.A.copy_(torch.tensor([[0.38, 0.04], [-0.06, 0.42]]))
     return layer.eval().requires_grad_(False)
+
+
+def test_weighted_phs_alignment_loss_is_finite_and_differentiable(frozen_fields, mapping):
+    shaper, model = frozen_fields
+    z_lvl = torch.tensor([[0.8, 0.6], [0.6, -0.8]])
+    z_all5 = torch.cat((z_lvl * 1.2, torch.tensor([[-0.8, 0.4]])))
+    with torch.no_grad():
+        q_lvl = mapping(z_lvl) - 0.025
+        q_all5 = mapping(z_all5) + 0.05
+    mapping.requires_grad_(True)
+    loss = unified_phs_alignment_loss(
+        model, mapping, model.autonomous_drift, partial(phs_velocity, shaper),
+        z_all5, q_all5, z_lvl, q_lvl, w_anc=100.0, off_cycle_field_weight=0.05,
+    )
+    assert loss.ndim == 0 and loss.isfinite()
+    loss.backward()
+    assert all(p.grad is not None and p.grad.isfinite().all() for p in mapping.parameters())
 
 
 @torch.no_grad()

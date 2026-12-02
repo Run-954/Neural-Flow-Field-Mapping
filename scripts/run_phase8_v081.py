@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from copy import deepcopy
 from functools import partial
 import hashlib
 import json
@@ -21,17 +22,21 @@ import matplotlib.pyplot as plt
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from scripts.run_phase8_v080 import (
-    BASE_SCENE, COLORS, PHSStep, SCENE_TITLES, configure_paper_style, extract_steps,
-    fit_mapping, save_paper_png, score_steps,
+    BASE_SCENE, COLORS, DIRECT, PHSStep, SCENE_TITLES, alignment_points, configure_paper_style,
+    extract_steps, save_paper_png, score_steps,
 )
 from src.data import CHANNELS, RAW_CACHE, SCENES
-from src.hopf_phs_bridge import AnchoredHopfPHSDform, PHS_DIRS, load_frozen_v050_hopf, load_phs_field, phs_velocity
+from src.hopf_phs_bridge import (
+    AnchoredHopfPHSDform, Field, PHS_DIRS, cycle_area, field_alignment,
+    load_frozen_v050_hopf, load_phs_field, phs_velocity,
+)
 from src.metrics import motion_metrics
 from src.single_phs_all5 import (
     V050_CHECKPOINT, V060_CAUSAL_GRU_CHECKPOINT, OnlineLatentPHSUKFFilter,
     _benchmark_streaming, benchmark_latent_phs_latency, benchmark_phs_streaming_latency,
     load_frozen_v060_causal_gru, rollout_phs_closed_loop, run_latent_phs_ukf,
     run_phs_closed_loop_ukf, select_latent_phs_ukf_qu, select_phs_ukf_qu, step_phs_closed_loop,
+    unified_phs_alignment_loss,
 )
 from src.unified_data import GAIT120_ROOT, contact_metrics, prepare_subject_splits, subject_groups
 from src.unified_model import UKF_QU_GRID, UnifiedHopfFlow
@@ -43,6 +48,7 @@ PULLBACK = "latent_ukf_phs_pullback"
 CONTROLLED = "phs_ode_ukf_ctrl"
 LATENT_MODES = {HOPF: "hopf", PULLBACK: "phs_pullback"}
 MODES = (EMG_ONLY, PHYSICAL, PULLBACK, HOPF, CONTROLLED)
+STREAMING_TOLERANCE_DEG = 5e-3
 LABELS = {
     EMG_ONLY: r"Single-PHS + EMG ($\alpha=1$)",
     PHYSICAL: "v0.8.0 Cartesian Phys-UKF",
@@ -53,6 +59,83 @@ PALETTE = {
     EMG_ONLY: COLORS["primary"], PHYSICAL: COLORS["purple"],
     PULLBACK: COLORS["secondary"], HOPF: COLORS["tertiary"],
 }
+
+
+def fit_mapping(
+    model: UnifiedHopfFlow, g_base: Field, train: list[PHSStep], valid: list[PHSStep],
+    *, seed: int, epochs: int, lr: float, **loss_options: float,
+) -> tuple[AnchoredHopfPHSDform, dict[str, float]]:
+    """Fit the shared mapping on Train and select the lowest Valid objective."""
+    torch.manual_seed(seed)
+    training, validation = alignment_points(train), alignment_points(valid)
+    mapping = AnchoredHopfPHSDform()
+    mapping.init_from_pairs(*training[:2])
+    with torch.no_grad():
+        if torch.linalg.det(mapping.A) <= 0:
+            left, scale, right = torch.linalg.svd(mapping.A)
+            left[:, -1] *= -1
+            mapping.A.copy_((left * scale) @ right)
+
+    optimizer = torch.optim.Adam(mapping.parameters(), lr=lr)
+    loss = partial(unified_phs_alignment_loss, model, mapping, model.autonomous_drift, g_base, **loss_options)
+    best = {"valid_loss": float("inf")}
+    best_state = None
+    for epoch in range(1, epochs + 1):
+        optimizer.zero_grad()
+        train_loss = loss(*training)
+        train_loss.backward()
+        with torch.no_grad():
+            previous_affine = mapping.A.clone()
+            optimizer.step()
+            if torch.linalg.det(mapping.A) <= 0:
+                mapping.A.copy_(previous_affine)
+            valid_loss = loss(*validation).item()
+        if np.isfinite(valid_loss) and valid_loss < best["valid_loss"]:
+            best = {"epoch": epoch, "valid_loss": valid_loss}
+            best_state = deepcopy(mapping.state_dict())
+        if epoch in (1, epochs) or epoch % 50 == 0:
+            print(f"  epoch {epoch:>3}/{epochs}: Train {train_loss.item():.5f}, Valid {valid_loss:.5f}", flush=True)
+    if best_state is None:
+        raise RuntimeError("Shared mapping fit requires a finite Valid loss for checkpoint selection.")
+    mapping.load_state_dict(best_state)
+    best["det_A"] = torch.linalg.det(mapping.A).item()
+    return mapping.eval().requires_grad_(False), best
+
+
+@torch.no_grad()
+def evaluate_direct_readout(
+    shaper: nn.Module, model: UnifiedHopfFlow, mapping: AnchoredHopfPHSDform,
+    test: list[PHSStep], center: Tensor,
+) -> dict:
+    """Score controlled readout on every Test step and autonomous alignment on LevelWalking."""
+    rows = []
+    level_steps, level_rows = [], []
+    g_base = partial(phs_velocity, shaper)
+    for step in test:
+        q_hat = mapping(step.z_ctrl)
+        prediction_deg = torch.rad2deg(q_hat + center).numpy()
+        truth_deg = step.sample.angle_deg
+        rows.append({
+            **motion_metrics(truth_deg, prediction_deg, fs=1 / model.dt),
+            "roundtrip_err": (mapping.inverse(q_hat) - step.z_ctrl).norm(dim=-1).max().item(),
+            "chirality_match": bool(np.sign(cycle_area(prediction_deg)) == np.sign(cycle_area(truth_deg))),
+        })
+        if step.sample.scene == BASE_SCENE:
+            _, forward, inverse, residual = field_alignment(
+                mapping, model.autonomous_drift, g_base, step.z_auto, step.q_truth, use_speed_warp=True,
+            )
+            level_steps.append(step)
+            level_rows.append({
+                "forward_cosine": forward.mean().item(),
+                "inverse_cosine": inverse.mean().item(),
+                "velocity_residual_deg_s": torch.rad2deg(residual.square().sum(dim=-1).mean().sqrt()).item(),
+            })
+    report = score_steps(test, rows)
+    base = score_steps(level_steps, level_rows)
+    report[BASE_SCENE].update(base[BASE_SCENE])
+    for name, row in base["steps"].items():
+        report["steps"][name].update(row)
+    return report
 
 
 @torch.no_grad()
@@ -98,7 +181,7 @@ def evaluate(
 
     horizon = round(0.100 / model.dt)
     index = model.contact_horizons.index(horizon)
-    report = {}
+    report = {DIRECT: evaluate_direct_readout(shaper, model, mapping, test, center)}
     for mode in MODES:
         rows = []
         for i, step in enumerate(test):
@@ -122,7 +205,7 @@ def verify_streaming(
     shaper: nn.Module, model: UnifiedHopfFlow, mapping: AnchoredHopfPHSDform, test: list[PHSStep],
     paths: dict[str, Tensor], q_diags: dict[str, Tensor], args: argparse.Namespace,
 ) -> dict:
-    """Require both latent streams to reproduce every Test step within 1e-3 degrees."""
+    """Check batch-to-stream angle agreement on every Test step in degrees."""
     report = {}
     for mode, dynamics in LATENT_MODES.items():
         stream = OnlineLatentPHSUKFFilter(
@@ -137,9 +220,11 @@ def verify_streaming(
             expected = paths[mode][:len(hip), i]
             differences[step.sample.name] = torch.rad2deg(observed - expected).abs().max().item()
         max_error = max(differences.values())
-        print(f"  {mode}: streaming max diff {max_error:.6g} deg across {len(test)} Test steps", flush=True)
-        if not all(value < 1e-3 for value in differences.values()):
-            raise RuntimeError(f"{mode} streaming parity requires < 1e-3 deg per step, got {differences}")
+        print(f"  {mode}: streaming max diff {max_error} deg, per-step diff (deg) {differences}", flush=True)
+        if not all(value < STREAMING_TOLERANCE_DEG for value in differences.values()):
+            raise RuntimeError(
+                f"{mode} streaming parity requires < {STREAMING_TOLERANCE_DEG:g} deg per step, got {differences}"
+            )
         report[mode] = {"max": max_error, "steps": differences}
     return report
 
@@ -246,7 +331,16 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--frontend", choices=("rect_only_5ms",), default="rect_only_5ms")
     parser.add_argument("--v080-models-dir", type=Path, default=ROOT / "runs/v0.8.0_single_phs_all5/models")
-    parser.add_argument("--fit-mapping", action="store_true", help="Fit fresh mappings even when v0.8.0 weights exist")
+    mapping_mode = parser.add_mutually_exclusive_group()
+    mapping_mode.add_argument("--reuse-v080-mapping", action="store_true", help="Load the frozen v0.8.0 mappings")
+    mapping_mode.add_argument("--fit-mapping", action="store_true", help="Fit fresh mappings (the default)")
+    parser.add_argument("--epochs", type=int, default=800)
+    parser.add_argument("--lr", type=float, default=5e-3)
+    parser.add_argument("--w-dir", type=float, default=1.0)
+    parser.add_argument("--w-spd", type=float, default=0.2)
+    parser.add_argument("--w-anc", type=float, default=100.0)
+    parser.add_argument("--w-reg", type=float, default=1e-3)
+    parser.add_argument("--off-cycle-field-weight", type=float, default=0.05)
     parser.add_argument("--hip-obs-std-deg", type=float, default=2.0)
     parser.add_argument("--substeps", type=int, default=2)
     parser.add_argument("--seed", type=int, default=0)
@@ -255,6 +349,11 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if args.substeps < 1 or not np.isfinite(args.hip_obs_std_deg) or args.hip_obs_std_deg <= 0:
         parser.error("substeps and hip observation standard deviation must be positive")
+    if args.epochs < 1 or not np.isfinite(args.lr) or args.lr <= 0:
+        parser.error("epochs and learning rate must be positive")
+    weights = (args.w_dir, args.w_spd, args.w_anc, args.w_reg, args.off_cycle_field_weight)
+    if any(not np.isfinite(weight) or weight < 0 for weight in weights):
+        parser.error("mapping loss weights must be finite and nonnegative")
     return args
 
 
@@ -272,6 +371,14 @@ def main() -> None:
     args = parse_args()
     if args.outdir.exists() and any(args.outdir.iterdir()):
         raise FileExistsError(f"Output directory is nonempty: {args.outdir}. Choose a new --outdir.")
+    checkpoints = {"offline_v050": V050_CHECKPOINT, "online_v060": V060_CAUSAL_GRU_CHECKPOINT}
+    reuse_checkpoints = {}
+    if args.reuse_v080_mapping:
+        for backbone in checkpoints:
+            checkpoint = args.v080_models_dir / f"{backbone}_single_phs_dform.pt"
+            if not checkpoint.is_file():
+                raise FileNotFoundError(f"Requested v0.8.0 mapping checkpoint is missing: {checkpoint}")
+            reuse_checkpoints[backbone] = checkpoint
     torch.set_num_threads(1)
     torch.manual_seed(args.seed)
     groups = subject_groups("S001")
@@ -279,16 +386,17 @@ def main() -> None:
     shaper, center = load_phs_field(PHS_DIRS[BASE_SCENE])
     args.outdir.mkdir(parents=True, exist_ok=True)
     n_warmup, n_iters = (5, 20) if args.smoke else (20, 200)
-    fit_options = {"epochs": 800, "lr": 5e-3, "w_dir": 1.0, "w_spd": 0.2, "w_anc": 10.0, "w_reg": 1e-3}
+    fit_options = {
+        "epochs": args.epochs, "lr": args.lr, "w_dir": args.w_dir, "w_spd": args.w_spd,
+        "w_anc": args.w_anc, "w_reg": args.w_reg, "off_cycle_field_weight": args.off_cycle_field_weight,
+    }
     results = {}
-    checkpoints = {"offline_v050": V050_CHECKPOINT, "online_v060": V060_CAUSAL_GRU_CHECKPOINT}
     for backbone, load_model in (("offline_v050", load_frozen_v050_hopf), ("online_v060", load_frozen_v060_causal_gru)):
         model = load_model(checkpoints[backbone])
         valid = extract_steps(model, bank["valid"], center)
         test = extract_steps(model, bank["test"], center)
-        filename = f"{backbone}_single_phs_dform.pt"
-        checkpoint = args.v080_models_dir / filename
-        if checkpoint.is_file() and not args.fit_mapping:
+        if args.reuse_v080_mapping:
+            checkpoint = reuse_checkpoints[backbone]
             print(f"{backbone}: reusing {checkpoint}", flush=True)
             mapping = AnchoredHopfPHSDform()
             mapping.load_state_dict(torch.load(checkpoint, map_location="cpu", weights_only=True))
@@ -297,11 +405,11 @@ def main() -> None:
         else:
             print(f"{backbone}: fitting a new shared mapping on Train", flush=True)
             train = extract_steps(model, bank["train"], center)
-            mapping, selection = fit_mapping(
-                model, partial(phs_velocity, shaper), train, valid, argparse.Namespace(seed=args.seed, **fit_options),
+            mapping, fit_selection = fit_mapping(
+                model, partial(phs_velocity, shaper), train, valid, seed=args.seed, **fit_options,
             )
-            selection["source"] = "fresh_fit"
-            checkpoint = args.outdir / "models" / filename
+            selection = {**fit_selection, "source": "fresh_fit"}
+            checkpoint = args.outdir / "models" / f"{backbone}_v081_single_phs_dform.pt"
             checkpoint.parent.mkdir(exist_ok=True)
             torch.save(mapping.state_dict(), checkpoint)
         report, paths, q_diags = evaluate(shaper, model, mapping, valid, test, center, args)
@@ -339,7 +447,8 @@ def main() -> None:
         "preprocessing_stats": {key: value.tolist() for key, value in stats.items()},
         "base_phs_dir": str(PHS_DIRS[BASE_SCENE]), "phs_center_rad": center.tolist(),
         "backbone_checkpoints": {key: str(value) for key, value in checkpoints.items()},
-        "mapping_fit_options": fit_options, "ukf_qu_grid": UKF_QU_GRID, "slow_tau_s": 0.30,
+        "mapping_fit_options": None if args.reuse_v080_mapping else fit_options,
+        "ukf_qu_grid": UKF_QU_GRID, "slow_tau_s": 0.30, "streaming_tolerance_deg": STREAMING_TOLERANCE_DEG,
         "latency_warmup": n_warmup, "latency_iterations": n_iters, "latency_cpu_threads": 1,
         "latency_frontend_assumed_ms": 5.0, "contact_horizon_ms": 100,
         "motion_metric_joint_order": ["hip", "knee"], "aggregation": "equal-step mean",

@@ -37,18 +37,39 @@ def unified_phs_alignment_loss(
     model: UnifiedHopfFlow, mapping: AnchoredHopfPHSDform, f_auto: Field, g_base_phs: Field,
     z_all5: Tensor, q_all5: Tensor, z_lvl_auto: Tensor, q_lvl_truth: Tensor,
     *, w_dir: float = 1.0, w_spd: float = 0.2, w_anc: float = 10.0, w_reg: float = 1e-3,
+    off_cycle_field_weight: float = 1.0,
 ) -> Tensor:
-    """Align the frozen autonomous fields on both domains and anchor the shared readout."""
-    z_field = torch.cat((z_lvl_auto, z_all5), dim=0)
-    q_field = torch.cat((q_lvl_truth, q_all5), dim=0)
-    q_hat, fwd_cos, inv_cos, residual = field_alignment(
-        mapping, f_auto, g_base_phs, z_field, q_field, use_speed_warp=True,
-    )
-    direction = 1 - (fwd_cos.mean() + inv_cos.mean()) / 2
-    # The suffix of q_hat is mapping(z_all5) from the forward JVP.
-    anchor_mse = (q_hat[len(z_lvl_auto):] - q_all5).square().mean()
+    """Align the base and all-scene fields and anchor all controlled frames in radians."""
+    if off_cycle_field_weight == 1.0:
+        # Preserve v0.8.0's frame-weighted objective at the default.
+        q_hat, fwd_cos, inv_cos, residual = field_alignment(
+            mapping, f_auto, g_base_phs, torch.cat((z_lvl_auto, z_all5)), torch.cat((q_lvl_truth, q_all5)),
+            use_speed_warp=True,
+        )
+        q_hat_all5 = q_hat[len(z_lvl_auto):]
+        direction = 1 - (fwd_cos.mean() + inv_cos.mean()) / 2
+        speed_mse = residual.square().mean()
+    else:
+        _, fwd_lvl, inv_lvl, residual_lvl = field_alignment(
+            mapping, f_auto, g_base_phs, z_lvl_auto, q_lvl_truth, use_speed_warp=True,
+        )
+        dir_lvl = 1 - (fwd_lvl.mean() + inv_lvl.mean()) / 2
+        spd_lvl = residual_lvl.square().mean()
+        direction, speed_mse = dir_lvl, spd_lvl
+        if off_cycle_field_weight > 0:
+            q_hat_all5, fwd_all5, inv_all5, residual_all5 = field_alignment(
+                mapping, f_auto, g_base_phs, z_all5, q_all5, use_speed_warp=True,
+            )
+            dir_all5 = 1 - (fwd_all5.mean() + inv_all5.mean()) / 2
+            spd_all5 = residual_all5.square().mean()
+            total_weight = 1 + off_cycle_field_weight
+            direction = (dir_lvl + off_cycle_field_weight * dir_all5) / total_weight
+            speed_mse = (spd_lvl + off_cycle_field_weight * spd_all5) / total_weight
+        else:
+            q_hat_all5 = mapping(z_all5)
+    anchor_mse = (q_hat_all5 - q_all5).square().mean()
     return (
-        w_dir * direction + w_spd * residual.square().mean()
+        w_dir * direction + w_spd * speed_mse
         + w_anc * anchor_mse + w_reg * mapping.deformation_energy(z_all5)
     )
 
